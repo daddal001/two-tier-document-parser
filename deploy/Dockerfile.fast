@@ -18,9 +18,10 @@ FROM python:3.14-slim
 # The only system library the wheels do not bring with them is OpenMP, which onnxruntime (the
 # layout model) loads. Every locked dependency has a wheel for x86-64 and arm64, so no compiler
 # or development headers are installed.
-# zlib1g is upgraded because the base image can lag a published fix (CVE-2026-85091, fixed in
-# 1:1.3.dfsg+really1.3.1-1+deb13u1); once the base includes it this changes nothing.
-RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade zlib1g \
+# zlib1g and libzstd1 are upgraded because the base image can lag a published fix (CVE-2026-85091
+# in zlib1g, CVE-2026-124851 in libzstd1, each fixed by a Debian security update); once the base
+# includes them this changes nothing.
+RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade zlib1g libzstd1 \
     && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
