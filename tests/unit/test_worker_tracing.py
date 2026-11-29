@@ -32,13 +32,34 @@ def pool(method, service="fast-parser"):
 
 
 @pytest.mark.parametrize("method", ["spawn", "forkserver"])
-def test_a_worker_started_without_inheriting_the_parent_gets_a_provider(monkeypatch, method):
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", ENDPOINT)
-    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
-    monkeypatch.delenv("OTEL_SERVICE_NAME", raising=False)
-    with pool(method) as workers:
-        assert workers.submit(probes.provider_name).result(timeout=120) == "TracerProvider"
-        assert workers.submit(probes.service_name).result(timeout=120) == "fast-parser"
+def test_a_worker_started_without_inheriting_the_parent_gets_a_provider(method):
+    # Runs in a fresh interpreter. The forkserver is one long-lived process per interpreter and
+    # keeps the environment it started with. On Linux with Python 3.14 it is the default start
+    # method, so an earlier test in the same run has already started it (with the CI settings,
+    # OTEL_SDK_DISABLED=true), and changing this process's environment afterwards cannot reach it.
+    outcome = run_python(
+        f"""
+        import multiprocessing, os
+        from concurrent.futures import ProcessPoolExecutor
+        from tests import worker_failures as probes
+        from two_tier_parser.common.worker import init_worker
+
+        for name in ("OTEL_SDK_DISABLED", "OTEL_SERVICE_NAME"):
+            os.environ.pop(name, None)
+        if __name__ == "__main__":
+            with ProcessPoolExecutor(
+                max_workers=1,
+                mp_context=multiprocessing.get_context({method!r}),
+                initializer=init_worker,
+                initargs=("fast-parser",),
+            ) as workers:
+                provider = workers.submit(probes.provider_name).result(timeout=120)
+                service = workers.submit(probes.service_name).result(timeout=120)
+            print(provider, service)
+        """,
+        OTEL_EXPORTER_OTLP_ENDPOINT=ENDPOINT,
+    )
+    assert outcome == "TracerProvider fast-parser"
 
 
 def test_the_service_name_setting_is_honoured_in_workers(monkeypatch):
