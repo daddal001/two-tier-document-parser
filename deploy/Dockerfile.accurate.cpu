@@ -1,0 +1,43 @@
+FROM python:3.14-slim
+# zlib1g and libzstd1 are upgraded because the base image can lag a published fix (CVE-2026-85091
+# in zlib1g, CVE-2026-124851 in libzstd1, each fixed by a Debian security update); once the base
+# includes them this changes nothing.
+RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade zlib1g libzstd1 \
+    && apt-get install -y --no-install-recommends \
+    libgl1 libglib2.0-0 libgomp1 fonts-noto-core fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+# Every dependency, including MinerU's own, is pinned by this file, so a rebuild installs the
+# same versions. Regenerate it with `make constraints` after changing dependencies. It is
+# installed as it is, without resolving (--no-deps): uv resolved it, and resolving again would
+# apply the cap that MinerU's unused web-UI dependency puts on Pillow, which the file lifts
+# because Pillow decodes the images inside untrusted PDFs.
+COPY deploy/constraints/accurate-cpu.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --no-deps -r /tmp/requirements.txt
+COPY MinerU /opt/MinerU
+RUN pip install --no-cache-dir --no-deps -e /opt/MinerU
+COPY pyproject.toml README.md LICENSE ./
+COPY src/ src/
+# No `accurate` extra: it adds PyTorch, whose default Linux wheel bundles CUDA libraries.
+# The ONNX pipeline backend selected below does not need it.
+RUN pip install --no-cache-dir --no-deps .
+COPY deploy/entrypoint-accurate.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+# Nothing installs packages at run time, so the installer, setuptools and their vendored
+# libraries (which image scanners report separately from the service's own pins) stay out of the
+# final image.
+RUN pip uninstall -y pip setuptools wheel
+# Run unprivileged. The platform may force UID 1000 and set no HOME, so everything MinerU
+# writes lives under MINERU_HOME, which that user owns. The models directory is owned by the
+# same user, so a new volume mounted there inherits it and the first start can download.
+ENV WORKERS=2 MINERU_DEVICE_MODE=cpu MINERU_DOWNLOAD_MODELS=pipeline \
+    MINERU_MODEL_SMALL_BACKEND=onnx MINERU_MODEL_SOURCE=huggingface \
+    MINERU_HOME=/opt/mineru HOME=/opt/mineru \
+    MINERU_MODEL_BASE_DIR=/models \
+    HF_HOME=/models/huggingface
+RUN mkdir -p /opt/mineru /models && chown -R 1000:1000 /opt/mineru /models
+USER 1000
+EXPOSE 8005
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8005/health')"
+ENTRYPOINT ["/entrypoint.sh"]

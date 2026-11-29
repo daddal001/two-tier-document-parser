@@ -16,7 +16,7 @@ from starlette.responses import Response
 # Add the submodule's src-layout root (tests/unit -> repository root -> src).
 sys.path.insert(0, str(Path(__file__).parents[2] / "src"))
 
-from two_tier_parser.common.json_logging import configure_json_logging
+from two_tier_parser.common.worker import init_worker
 from two_tier_parser.fast import main as fast_main
 from two_tier_parser.fast.models import ParseResponse
 from two_tier_parser.fast.service import parse_pdf
@@ -141,6 +141,7 @@ def test_multipart_routes_without_object_store(monkeypatch, route):
                     sent = True
                     return {"type": "http.request", "body": body, "more_body": False}
                 await asyncio.Event().wait()
+                return {"type": "http.disconnect"}
 
             async def send(message):
                 messages.append(message)
@@ -253,8 +254,8 @@ def test_broken_worker_pool_is_replaced_and_reported_as_retryable(
         {
             "max_workers": workers,
             "max_tasks_per_child": fast_main.MAX_TASKS,
-            "initializer": configure_json_logging,
-            "initargs": (None, "fast-parser"),
+            "initializer": init_worker,
+            "initargs": ("fast-parser",),
         }
     ]
 
@@ -302,7 +303,7 @@ def test_full_parse_maps_worker_loss_to_retryable_503(monkeypatch):
 
     monkeypatch.setattr(fast_main, "_executor_queue_depth", lambda: 0)
     monkeypatch.setattr(fast_main, "_read_pdf_from_request", read_fixture)
-    monkeypatch.setattr(fast_main.asyncio, "get_event_loop", lambda: BrokenLoop())
+    monkeypatch.setattr(fast_main.asyncio, "get_running_loop", lambda: BrokenLoop())
     monkeypatch.setattr(fast_main, "_recover_broken_executor", recover)
 
     with pytest.raises(fast_main.HTTPException) as raised:

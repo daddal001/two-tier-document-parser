@@ -7,6 +7,9 @@ on:
   push:
     branches: [main]
     paths:
+      - '.dockerignore'
+      - 'README.md'
+      - 'LICENSE'
       - 'deploy/Dockerfile.fast'
       - 'src/**'
       - 'pyproject.toml'
@@ -15,6 +18,9 @@ on:
       - '.github/workflows/container.yml'
   pull_request:
     paths:
+      - '.dockerignore'
+      - 'README.md'
+      - 'LICENSE'
       - 'deploy/Dockerfile.fast'
       - 'src/**'
       - 'pyproject.toml'
@@ -40,11 +46,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+          python-version: '3.14'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --frozen --extra fast --extra dev
       - name: Run the container tests
-        run: uv run --frozen --no-sync pytest tests/container -m container -v -p no:cacheprovider
+        run: uv run --frozen --no-sync pytest tests/container -m "container and not models" -v -p no:cacheprovider

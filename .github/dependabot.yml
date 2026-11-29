@@ -8,26 +8,21 @@ updates:
     groups:
       python-minor-and-patch:
         update-types: [minor, patch]
-  - package-ecosystem: pip
-    directory: /src/two_tier_parser/accurate
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 3
-    groups:
-      accurate-minor-and-patch:
-        update-types: [minor, patch]
   - package-ecosystem: docker
     directory: /deploy
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
     ignore:
-      # The package supports Python 3.11 and 3.12 (requires-python); a newer base image
-      # cannot install it. Patch updates of the supported minor still arrive.
+      # The services run on Python 3.14 and the package supports 3.12 to 3.14 (requires-python);
+      # 3.15 cannot install yet (onnxruntime and pyyaml have no 3.15 wheels). Patch updates of
+      # the supported minor still arrive.
       - dependency-name: python
         update-types: [version-update:semver-major, version-update:semver-minor]
-      # The GPU base image is chosen to match the pinned MinerU release, and it can only be
-      # validated on a GPU host. Move it by hand together with the MinerU pin.
+      # The CUDA base image is vLLM's, and it can only be validated on a GPU host. It stays
+      # inside the range MinerU declares (<0.31.0): 0.32.0 and 0.34.0 both broke MinerU's
+      # vision-language model on a T4. It moves by hand, with a T4 run and recompiled pins
+      # (scripts/compile_gpu_constraints.py), together with the MinerU pin.
       - dependency-name: vllm/vllm-openai
   - package-ecosystem: github-actions
     directory: /

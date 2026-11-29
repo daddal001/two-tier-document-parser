@@ -1,0 +1,21 @@
+{
+  "version": "2.27.5",
+  "assets": {
+    "codeql-bundle-linux-arm64.tar.gz": {
+      "url": "https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.5/codeql-bundle-linux-arm64.tar.gz",
+      "sha256": "6f6d9d761cb558f0506acee422ea8f7e38e83d8c1010ad6e676e3bcd56471cca"
+    },
+    "codeql-bundle-linux64.tar.gz": {
+      "url": "https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.5/codeql-bundle-linux64.tar.gz",
+      "sha256": "a5f205466b976ea9b345957fc133eeea9021e71aeffc99243ec7b9e99b1d6ed5"
+    },
+    "codeql-bundle-osx64.tar.gz": {
+      "url": "https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.5/codeql-bundle-osx64.tar.gz",
+      "sha256": "e38052be1724adc048e28462b9792584278442c628fe0b94614e91daf705251c"
+    },
+    "codeql-bundle-win64.tar.gz": {
+      "url": "https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.5/codeql-bundle-win64.tar.gz",
+      "sha256": "6d0befdb4a1d60906b05610e16ac9d00b3d083ab885bb005d934a3a43fae69b4"
+    }
+  }
+}

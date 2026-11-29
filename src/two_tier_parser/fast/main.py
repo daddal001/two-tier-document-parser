@@ -20,6 +20,7 @@ import asyncio
 import importlib
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -27,7 +28,7 @@ import time
 import uuid
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
@@ -35,7 +36,11 @@ from opentelemetry import trace
 from starlette.datastructures import UploadFile
 
 from .. import API_VERSION
+from ..common.env import env_number
+from ..common.http_limits import BodyLimitMiddleware, exceeds, route_path
 from ..common.json_logging import configure_json_logging, safe_log_value
+from ..common.lifecycle import drain_budget, drain_pools
+from ..common.worker import init_worker, run_safely
 from .models import HealthResponse, PageRangeParseResponse, ParseResponse
 from .service import parse_pdf, parse_pdf_page_range
 from .storage import (
@@ -145,41 +150,24 @@ def _default_workers() -> int:
     return max(1, os.cpu_count() or 2)
 
 
-def _env_number(name: str, default: Any, kind: Any, minimum: Optional[float] = None) -> Any:
-    """Read a numeric setting, treating an empty value as unset.
-
-    An empty variable is what templated deployments produce for an unset value. A
-    malformed or out-of-range value stops startup with a message naming the variable.
-    """
-    raw = (os.getenv(name) or "").strip()
-    if not raw:
-        return default
-    try:
-        value = kind(raw)
-    except ValueError:
-        raise ValueError(f"{name} must be a number, got {raw!r}") from None
-    if minimum is not None and value < minimum:
-        raise ValueError(f"{name} must be at least {minimum}, got {raw!r}")
-    return value
-
-
-WORKERS = _env_number("WORKERS", _default_workers(), int, minimum=1)
-MAX_TASKS = _env_number("WORKER_MAX_TASKS", 50, int, minimum=1)
+WORKERS = env_number("WORKERS", _default_workers(), int, minimum=1)
+MAX_TASKS = env_number("WORKER_MAX_TASKS", 50, int, minimum=1)
+SHUTDOWN_DRAIN_SECONDS = drain_budget()
 
 
 def _new_pool(workers: int) -> ProcessPoolExecutor:
     """Create a parser pool whose workers log like the parent process.
 
     Workers started with ``spawn`` or ``forkserver`` do not inherit the parent's
-    logging configuration, so each one applies the same environment-driven setup
-    when it starts. The initializer lives in a light module so a worker does not
-    import this application. Replacement pools use the same helper.
+    logging configuration or tracer provider, so each one applies the same
+    environment-driven setup when it starts. The initializer lives in a light module
+    so a worker does not import this application. Replacement pools use the same helper.
     """
     return ProcessPoolExecutor(
         max_workers=workers,
         max_tasks_per_child=MAX_TASKS,
-        initializer=configure_json_logging,
-        initargs=(None, "fast-parser"),
+        initializer=init_worker,
+        initargs=("fast-parser",),
     )
 
 
@@ -189,7 +177,7 @@ executor = _new_pool(WORKERS)
 # Eliminates priority inversion against multi-minute `/parse` calls on the
 # shared `executor`. The established default keeps at least two page workers;
 # deployments with tighter capacity can override this explicitly.
-PAGES_WORKERS = _env_number("PAGES_WORKERS", max(2, WORKERS // 2), int, minimum=1)
+PAGES_WORKERS = env_number("PAGES_WORKERS", max(2, WORKERS // 2), int, minimum=1)
 pages_executor = _new_pool(PAGES_WORKERS)
 _executor_reset_lock = threading.Lock()
 
@@ -227,7 +215,7 @@ def _recover_broken_executor(
 
 
 # backpressure threshold: 503 when queue depth > BACKPRESSURE_FACTOR × workers.
-PAGES_BACKPRESSURE_FACTOR = _env_number("PAGES_BACKPRESSURE_FACTOR", 2, int)
+PAGES_BACKPRESSURE_FACTOR = env_number("PAGES_BACKPRESSURE_FACTOR", 2, int)
 
 # Stage-2 `/parse` admission control. Symmetric to the `/parse-pages`
 # backpressure but on the SHARED `executor`. Without this, `/parse` had no
@@ -235,14 +223,14 @@ PAGES_BACKPRESSURE_FACTOR = _env_number("PAGES_BACKPRESSURE_FACTOR", 2, int)
 # the shared process pool, growing latency and memory instead of shedding load.
 # A 503 lets callers apply bounded backoff. This pool-specific check falls open
 # if the executor's private queue attribute is unavailable.
-PARSE_BACKPRESSURE_FACTOR = _env_number("PARSE_BACKPRESSURE_FACTOR", 2, int)
+PARSE_BACKPRESSURE_FACTOR = env_number("PARSE_BACKPRESSURE_FACTOR", 2, int)
 
 # Bound the complete document working set (uploads/storage reads plus executor work), not
 # only the private ProcessPoolExecutor queue. This prevents concurrent requests
 # from each passing a stale queue-depth check and buffering unbounded PDFs.
 # Default to the configured process slots for standalone deployments. Callers
 # can set a different positive bound for their memory and latency requirements.
-MAX_INFLIGHT_DOCUMENTS = _env_number(
+MAX_INFLIGHT_DOCUMENTS = env_number(
     "MAX_INFLIGHT_DOCUMENTS", WORKERS + PAGES_WORKERS, int, minimum=1
 )
 _HEALTH_TIMEOUT_NAME = (
@@ -250,7 +238,7 @@ _HEALTH_TIMEOUT_NAME = (
     if os.getenv("OBJECT_STORE_HEALTH_TIMEOUT_SECONDS")
     else "MINIO_HEALTH_TIMEOUT_SECONDS"
 )
-STORAGE_HEALTH_TIMEOUT_SECONDS = _env_number(_HEALTH_TIMEOUT_NAME, 1.5, float, minimum=0)
+STORAGE_HEALTH_TIMEOUT_SECONDS = env_number(_HEALTH_TIMEOUT_NAME, 1.5, float, minimum=0)
 if WORKERS < 1 or PAGES_WORKERS < 1 or MAX_TASKS < 1 or MAX_INFLIGHT_DOCUMENTS < 1:
     raise ValueError(
         "WORKERS, PAGES_WORKERS, WORKER_MAX_TASKS, and MAX_INFLIGHT_DOCUMENTS must be positive"
@@ -269,12 +257,44 @@ _TOO_LARGE_DETAIL = "File too large (max 100MB)"
 def _allowed_buckets() -> Optional[set]:
     """Return the claim-check bucket allow-list, or None when unrestricted.
 
-    PARSER_ALLOWED_BUCKETS is a comma-separated list. Unset or empty keeps the
-    default behavior of reading from any bucket the configured credentials can reach.
+    PARSER_ALLOWED_BUCKETS is a comma-separated list of bucket names. A ``*`` in the list is
+    the explicit way to allow every bucket the configured credentials can reach. Unset or
+    empty does the same, but is what the startup warning below is about: it should be a choice,
+    not a default nobody noticed.
     """
     raw = os.getenv("PARSER_ALLOWED_BUCKETS", "")
     names = {name.strip() for name in raw.split(",") if name.strip()}
+    if "*" in names:
+        return None
     return names or None
+
+
+def _warn_if_unrestricted() -> None:
+    """Say at startup that claim-check reads can reach every bucket the credentials can.
+
+    The service has no authentication of its own, and a claim-check request names the bucket and
+    key to read, so anyone who can reach it can have it read, and return the text of, any PDF
+    in any bucket its credentials may read. A service with no object store has nothing to
+    restrict and stays quiet; so does one that was told, in either direction, what to allow.
+    """
+    if not storage_configured() or os.getenv("PARSER_ALLOWED_BUCKETS", "").strip(" ,"):
+        return
+    logger.warning(
+        "Claim-check reads are not restricted to specific buckets",
+        extra={
+            "service_name": "fast-parser",
+            "component": "security",
+            "setting": "PARSER_ALLOWED_BUCKETS",
+            "remedy": "Set PARSER_ALLOWED_BUCKETS to the buckets this service should read, "
+            "or to * to allow all of them on purpose and silence this warning.",
+        },
+    )
+
+
+@app.on_event("startup")
+async def startup_event() -> None:
+    """Log configuration the operator should have chosen on purpose."""
+    _warn_if_unrestricted()
 
 
 def _internal_error(message: str, safe_filename: str, exc: Exception) -> HTTPException:
@@ -303,89 +323,22 @@ def _internal_error(message: str, safe_filename: str, exc: Exception) -> HTTPExc
 
 _PARSER_PATHS = {"/parse", "/parse-pages"}
 
-
-def _route_path(scope: Any) -> str:
-    """Return the request path the router sees, without the ASGI ``root_path`` prefix.
-
-    Behind a path-prefixing proxy, servers such as uvicorn (``--root-path``) put the prefix
-    in ``scope["path"]`` and the router strips it again; comparing the raw path would
-    miss ``/parse`` and skip the body limit and admission control.
-    """
-    path = scope["path"]
-    root = (scope.get("root_path") or "").rstrip("/")
-    if root and (path == root or path.startswith(root + "/")):
-        path = path[len(root) :]
-    return path.rstrip("/") or "/"
-
-
-def _exceeds(declared: str, limit: int) -> bool:
-    """Return True when a ``Content-Length`` value is a number above the limit.
-
-    ``str.isdigit`` also accepts characters such as superscript digits that ``int``
-    rejects, so the value must be ASCII as well.
-    """
-    return declared.isascii() and declared.isdigit() and int(declared) > limit
-
-
-class _BodyTooLarge(HTTPException):
-    """Raised from the request stream once the body passes its limit."""
-
-    def __init__(self) -> None:
-        super().__init__(status_code=413, detail=_TOO_LARGE_DETAIL)
-
-
 # A JSON claim-check request is a few hundred bytes; this only stops a stream that never ends.
 _JSON_BODY_LIMIT_BYTES = 1024 * 1024
 
-
-class BodyLimitMiddleware:
-    """Stop oversized request bodies while they stream, before anything is spooled.
-
-    ``Content-Length`` is checked first so an honest oversized request is refused
-    without reading a byte. A chunked request, or one that understates its length,
-    is counted as it arrives and the read is aborted with 413 at the limit, so the
-    multipart parser never writes the rest of the body to temporary storage.
-    """
-
-    def __init__(self, app: Any) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] != "http" or scope["method"] != "POST":
-            await self.app(scope, receive, send)
-            return
-        if _route_path(scope) not in _PARSER_PATHS:
-            await self.app(scope, receive, send)
-            return
-
-        headers = {k.lower(): v for k, v in scope["headers"]}
-        multipart = b"multipart/form-data" in headers.get(b"content-type", b"").lower()
-        limit = MAX_PDF_BYTES + _MULTIPART_OVERHEAD_BYTES if multipart else _JSON_BODY_LIMIT_BYTES
-
-        declared = headers.get(b"content-length", b"").decode("latin-1")
-        if _exceeds(declared, limit):
-            await JSONResponse(status_code=413, content={"detail": _TOO_LARGE_DETAIL})(
-                scope, receive, send
-            )
-            return
-
-        received = 0
-
-        async def counting_receive() -> Any:
-            nonlocal received
-            message = await receive()
-            if message["type"] == "http.request":
-                received += len(message.get("body", b""))
-                if received > limit:
-                    raise _BodyTooLarge()
-            return message
-
-        await self.app(scope, counting_receive, send)
+_route_path = route_path
+_exceeds = exceeds
 
 
 # Registered before the admission middleware below, so it sits closer to the routes: the 413 raised
 # from the request stream is then converted to a response by the framework's exception handling.
-app.add_middleware(BodyLimitMiddleware)
+app.add_middleware(
+    BodyLimitMiddleware,
+    paths=_PARSER_PATHS,
+    upload_limit=lambda: MAX_PDF_BYTES + _MULTIPART_OVERHEAD_BYTES,
+    json_limit=lambda: _JSON_BODY_LIMIT_BYTES,
+    detail=_TOO_LARGE_DETAIL,
+)
 
 
 @app.middleware("http")
@@ -488,7 +441,7 @@ NO_GIL = not getattr(sys, "_is_gil_enabled", lambda: True)()
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    """Clean up both process pools on shutdown ."""
+    """Stop both process pools within the drain budget; stuck workers are terminated."""
     logger.info(
         "Shutting down, cleaning up process pools",
         extra={
@@ -498,8 +451,12 @@ async def shutdown_event():
             "pages_executor_workers": PAGES_WORKERS,
         },
     )
-    executor.shutdown(wait=True)
-    pages_executor.shutdown(wait=True)
+    await drain_pools(
+        [executor, pages_executor],
+        budget_s=SHUTDOWN_DRAIN_SECONDS,
+        logger=logger,
+        service_name="fast-parser",
+    )
 
 
 @app.get("/metrics")
@@ -570,6 +527,31 @@ def _sanitize_filename(filename: str) -> str:
     return safe_name
 
 
+# The most a request may ask for. A request with no limit of its own gets the defaults below, and
+# one asking for more than a ceiling gets the ceiling. The defaults sit at or above the largest
+# budgets callers are known to send for previews (100,000 images, ten times a 100 MiB PDF, and
+# 10^10 pixels), so they stop absurd values without changing a real request; lower them with
+# these settings to fit the memory of the container.
+IMAGE_MAX_COUNT_CEILING = env_number("IMAGE_MAX_COUNT_CEILING", 100_000, int, minimum=0)
+IMAGE_MAX_BYTES_CEILING = env_number("IMAGE_MAX_BYTES_CEILING", 1_100_000_000, int, minimum=0)
+IMAGE_MAX_PIXELS_CEILING = env_number("IMAGE_MAX_PIXELS_CEILING", 10_000_000_000, int, minimum=0)
+
+
+def _payload_integer(payload: dict, name: str, default: int) -> int:
+    """Keep the established fallback for malformed options, but reject non-finite numbers."""
+    value = payload.get(name, default)
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            finite = math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            finite = True
+        if not finite:
+            raise HTTPException(status_code=400, detail=f"'{name}' must be a finite number")
+        return default
+
+
 def _image_opts_from_payload(payload: dict, *, stage1: bool = False) -> dict:
     """Extract image-extraction options from a JSON request payload.
 
@@ -583,24 +565,15 @@ def _image_opts_from_payload(payload: dict, *, stage1: bool = False) -> dict:
     extract = payload.get("extract_images", True)
     if isinstance(extract, str):
         extract = extract.strip().lower() in {"1", "true", "yes"}
-    try:
-        max_count = int(payload.get("image_max_count", default_max_count))
-    except (TypeError, ValueError):
-        max_count = default_max_count
-    try:
-        max_bytes = int(payload.get("image_max_bytes", default_max_bytes))
-    except (TypeError, ValueError):
-        max_bytes = default_max_bytes
-    try:
-        max_pixels = int(payload.get("image_max_pixels", default_max_pixels))
-    except (TypeError, ValueError):
-        max_pixels = default_max_pixels
+    max_count = _payload_integer(payload, "image_max_count", default_max_count)
+    max_bytes = _payload_integer(payload, "image_max_bytes", default_max_bytes)
+    max_pixels = _payload_integer(payload, "image_max_pixels", default_max_pixels)
 
     return {
         "extract_images_flag": bool(extract),
-        "image_max_count": max(0, max_count),
-        "image_max_bytes": max(0, max_bytes),
-        "image_max_pixels": max(0, max_pixels),
+        "image_max_count": min(max(0, max_count), IMAGE_MAX_COUNT_CEILING),
+        "image_max_bytes": min(max(0, max_bytes), IMAGE_MAX_BYTES_CEILING),
+        "image_max_pixels": min(max(0, max_pixels), IMAGE_MAX_PIXELS_CEILING),
     }
 
 
@@ -608,7 +581,7 @@ async def _read_pdf_from_request(
     request: Request,
     *,
     stage1: bool = False,
-) -> tuple[bytes, str, str, Optional[str], int, dict]:
+) -> tuple[Union[bytes, bytearray], str, str, Optional[str], int, dict]:
     """Extract PDF bytes and filename from either JSON (claim-check) or multipart request.
 
     Returns:
@@ -635,10 +608,7 @@ async def _read_pdf_from_request(
         key = payload.get("key")
         filename = payload.get("filename", "document.pdf")
         task_id = payload.get("task_id")
-        try:
-            start_page = max(0, int(payload.get("start_page", 0)))
-        except (TypeError, ValueError):
-            start_page = 0
+        start_page = max(0, _payload_integer(payload, "start_page", 0))
         image_opts = _image_opts_from_payload(payload, stage1=stage1)
 
         if not isinstance(bucket, str) or not bucket or not isinstance(key, str) or not key:
@@ -676,6 +646,7 @@ async def _read_pdf_from_request(
             },
         )
 
+        pdf_bytes: Union[bytes, bytearray]
         try:
             pdf_bytes = await asyncio.to_thread(read_object, bucket, key, MAX_PDF_BYTES)
         except ObjectTooLarge:
@@ -750,6 +721,31 @@ async def _read_pdf_from_request(
         )
 
 
+def _preemption_detail(result: dict, last_page: int, total_pages: int) -> dict:
+    """The body of a 409: where the parse stopped, and everything it finished.
+
+    A resume starts after ``last_page_parsed``, so the pages parsed before the cancel exist
+    nowhere else. The body therefore carries their Markdown and images, and the resumed
+    response (which covers only the remaining pages) completes the document when appended
+    to it. The first four keys predate the prefix and keep their meaning.
+    """
+    metadata = result["metadata"]
+    markdown = result.get("markdown", "")
+    detail = {
+        "reason": "preempted",
+        "last_page_parsed": last_page,
+        "pages_total": total_pages,
+        "markdown_prefix_length": len(markdown),
+        "start_page": metadata.get("start_page", 0),
+        "markdown_prefix": markdown,
+        "images": result.get("images", []),
+    }
+    for key in ("skipped_pages", "images_truncated"):
+        if key in metadata:
+            detail[key] = metadata[key]
+    return detail
+
+
 @app.post("/parse", response_model=ParseResponse)
 async def parse(request: Request) -> ParseResponse:
     """Parse PDF file to markdown.
@@ -793,6 +789,7 @@ async def parse(request: Request) -> ParseResponse:
                 raise HTTPException(
                     status_code=503,
                     detail="parse_pool_saturated",
+                    headers={"Retry-After": "2"},
                 )
 
             pdf_bytes, safe_filename, parse_source, task_id, start_page, image_opts = (
@@ -833,7 +830,7 @@ async def parse(request: Request) -> ParseResponse:
 
         # Parse PDF in process pool
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             logger.debug(
                 "Submitting to process pool",
                 extra={
@@ -846,6 +843,7 @@ async def parse(request: Request) -> ParseResponse:
             active_executor = executor
             result = await loop.run_in_executor(
                 active_executor,
+                run_safely,
                 parse_pdf,
                 pdf_bytes,
                 safe_filename,  # SECURITY: Use sanitized filename
@@ -891,12 +889,7 @@ async def parse(request: Request) -> ParseResponse:
                 span.set_attribute("parse.last_page_parsed", last_page)
                 raise HTTPException(
                     status_code=409,
-                    detail={
-                        "reason": "preempted",
-                        "last_page_parsed": last_page,
-                        "pages_total": total_pages,
-                        "markdown_prefix_length": len(result.get("markdown", "")),
-                    },
+                    detail=_preemption_detail(result, last_page, total_pages),
                 )
 
             total_time_ms = int((time.perf_counter() - request_start) * 1000)
@@ -940,7 +933,9 @@ async def parse(request: Request) -> ParseResponse:
             raise _internal_error("Parsing failed", safe_filename, e)
 
 
-@app.post("/parse-pages", response_model=PageRangeParseResponse)
+# Unset fields are left out so a clean response has no null-valued skipped_pages, warning or
+# images_truncated keys; every field the parser sets is still returned, null or not.
+@app.post("/parse-pages", response_model=PageRangeParseResponse, response_model_exclude_unset=True)
 async def parse_pages(
     request: Request,
     start_page: int = Query(0, ge=0, description="Start page (0-indexed, inclusive)"),
@@ -989,6 +984,7 @@ async def parse_pages(
             raise HTTPException(
                 status_code=503,
                 detail="parse_pages_pool_saturated",
+                headers={"Retry-After": "2"},
             )
 
         try:
@@ -1022,10 +1018,11 @@ async def parse_pages(
         # `executor`. Refresh queue-depth after submit so the gauge reflects
         # the new pending count for any concurrent scrape.
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             active_executor = pages_executor
             future = loop.run_in_executor(
                 active_executor,
+                run_safely,
                 parse_pdf_page_range,
                 pdf_bytes,
                 safe_filename,  # SECURITY: Use sanitized filename

@@ -14,6 +14,9 @@ repos:
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
+        # Colab saves a notebook without a final newline, and every save from Colab would
+        # otherwise fail this hook.
+        exclude: ^examples/notebooks/.*\.ipynb$
       - id: check-yaml
         args: ['--unsafe']
       - id: check-json
@@ -31,7 +34,7 @@ repos:
 
   # ── Secrets and internal references ────────────────────────────
   - repo: https://github.com/gitleaks/gitleaks
-    rev: 2ca41cc1372d1e939a6a879f18cdc19fc1cac1ce  # frozen: v8.30.0
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e  # frozen: v8.30.1
     hooks:
       - id: gitleaks
   - repo: local
@@ -91,10 +94,34 @@ repos:
         files: ^(src/.*\.py|pyproject\.toml)$
       - id: pytest
         name: tests (no live services, no models)
-        entry: pytest tests -q -m "not models and not integration and not container" --cov=src/two_tier_parser --cov-branch --cov-report=term:skip-covered
+        entry: pytest tests -q -m "not models and not integration and not container and not security" --cov=src/two_tier_parser --cov-branch --cov-report=term:skip-covered
         language: system
         pass_filenames: false
         files: ^(src/.*\.py|tests/.*\.py|scripts/.*\.py|pyproject\.toml|uv\.lock)$
+
+  # ── Static analysis the way GitHub runs it ─────────────────────
+  # Downloads a pinned, checksum-verified CodeQL bundle on first use (several hundred megabytes,
+  # cached in .codeql-cache) and scans the Python and Actions code with the repository's CodeQL
+  # configuration. CI skips it because the CodeQL workflow runs the same queries.
+  - repo: local
+    hooks:
+      - id: codeql
+        name: CodeQL Python and Actions security analysis
+        entry: python scripts/codeql_precommit.py
+        language: system
+        pass_filenames: false
+        require_serial: true
+        files: '(\.py$|^\.github/.*\.ya?ml$|^scripts/codeql-bundle\.json$|^\.pre-commit-config\.yaml$)'
+
+  # ── Release metadata ───────────────────────────────────────────
+  - repo: local
+    hooks:
+      - id: version-sync
+        name: package, metadata and changelog name the same release
+        entry: python scripts/check_versions.py
+        language: system
+        pass_filenames: false
+        files: ^(pyproject\.toml|CHANGELOG\.md|src/two_tier_parser/__init__\.py|scripts/check_versions\.py)$
 
   # ── Workflows, Dockerfiles and shell ───────────────────────────
   - repo: https://github.com/rhysd/actionlint
