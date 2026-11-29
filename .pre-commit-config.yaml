@@ -14,6 +14,9 @@ repos:
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
+        # Colab saves a notebook without a final newline, and every save from Colab would
+        # otherwise fail this hook.
+        exclude: ^examples/notebooks/.*\.ipynb$
       - id: check-yaml
         args: ['--unsafe']
       - id: check-json
