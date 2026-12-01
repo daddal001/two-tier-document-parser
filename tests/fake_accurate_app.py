@@ -9,7 +9,9 @@ from two_tier_parser.accurate import main
 
 
 def fake_parse(pdf_bytes, filename):
-    time.sleep(2)  # long enough for a second request to find the only slot taken
+    # Long enough for a second request to find the only slot taken: the notebook's check sends it
+    # 1.5 seconds after the first, and a slow or busy machine delays that by a second or more.
+    time.sleep(6)
     return {
         "markdown": "# fake document",
         "images": [],
@@ -17,7 +19,7 @@ def fake_parse(pdf_bytes, filename):
         "formulas": [],
         "metadata": {
             "pages": 2,
-            "processing_time_ms": 2000,
+            "processing_time_ms": 6000,
             "parser": "mineru",
             "backend": "pipeline",
             "gpu_used": main.GPU_AVAILABLE,
